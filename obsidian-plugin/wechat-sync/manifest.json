@@ -1,0 +1,9 @@
+{
+  "id": "wechat-sync",
+  "name": "微信消息同步",
+  "version": "1.0.0",
+  "minAppVersion": "1.5.0",
+  "description": "定时调用本机脚本，把微信聊天记录解密导出为 Markdown 笔记。",
+  "author": "七哥",
+  "isDesktopOnly": true
+}

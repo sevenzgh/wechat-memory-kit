@@ -1,0 +1,15 @@
+node_modules/
+.DS_Store
+*.log
+logs/
+__pycache__/
+*.pyc
+
+# 本机数据与产物，绝不入库
+state/
+WeChatData/
+export/
+index/
+*.plain.db
+*.db-wal
+*.db-shm

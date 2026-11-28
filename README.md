@@ -1,0 +1,281 @@
+# 微信记忆工具包
+
+**把 macOS 微信 4.x 的聊天记录，导出成你自己能读的明文。**
+
+这是一件看起来简单、实际很难的事：微信的本地数据库是 SQLCipher 加密的，每个库一把独立密钥，
+密钥只存在于运行中的进程内存里，官方没有提供任何导出接口。这个包解决的就是这一环。
+
+拿到的明文你可以随便用——喂给大模型、导进笔记软件、写 SQL 查、做全文检索。
+**后面怎么用是你的事，这个包不再替你决定。**
+
+---
+
+## 三层，只有第一层是必做的
+
+| 层 | 内容 | 必做？ | 产出 |
+|---|---|---|---|
+| **L1 提取** | 解密所有消息分库 → 导出明文 → 建检索索引 | ✅ 必做 | 每会话 Markdown + 全量 JSONL + 解密后的 SQLite + 可检索索引 |
+| L2 提纯 | 分档、抽待办、按主题/按人聚合 → Obsidian | 可选 | 几十 KB 的提纯页面 |
+| L3 检索 | 起 MCP 服务，让别的设备上的 AI 直接查（索引 L1 已建） | 可选 | 一个 HTTP 检索接口 |
+
+L1 做完，这件事就闭环了。L2/L3 是同一套数据的另外两种用法，不做不影响 L1。
+
+---
+
+## 装之前确认三件事
+
+| 条件 | 怎么查 | 不满足会怎样 |
+|---|---|---|
+| macOS 12+ | 左上角  → 关于本机 | 不支持 Windows，微信 3.x 也不行 |
+| Node.js 22+ | `node -v` | 装不上依赖（数据库驱动硬性要求） |
+| 微信 4.x 且已登录 | 打开微信看看 | 没有数据可导 |
+
+Xcode 命令行工具建议装（`xcode-select --install`），抓密钥时要用。
+
+---
+
+## 五步跑通（L1）
+
+```bash
+git clone https://github.com/sevenzgh/wechat-memory-kit.git
+cd wechat-memory-kit
+bash install.sh --core      # 1. 环境 + 依赖 + 目录（不建 Obsidian 库）
+bash bin/setup-keys.sh      # 2. 抓密钥（最容易卡住，见下）
+bash bin/extract.sh         # 3. 导出明文
+```
+
+跑完打开 `~/WeChatData/export/manifest.json`，看两个数字：`totals.messages` 和
+`totals.from`。前者是总条数，后者是最早一条的时间。**如果时间只到最近几个月，
+说明历史分库没抓到**，往下看「历史消息」那一节。
+
+### 第 2 步为什么容易卡
+
+微信的数据库密钥只在运行时存在于内存里，macOS 不允许随便读别人的进程内存。
+要读，必须让微信「允许被调试」，这需要两个条件同时成立：
+
+1. 微信不带 Hardened Runtime（官方版带）
+2. 签名里有 `get-task-allow`（重签时注入，缺了照样被拒）
+
+脚本会检测，缺了会直接告诉你怎么办：
+
+```bash
+bash bin/setup-keys.sh --resign
+```
+
+这会退出微信 → 导出原 entitlements → 追加调试权限 → 重签 → 重新打开。
+**聊天记录不会丢**（数据在 Containers 里，签名不碰数据），但要重新登录一次。
+微信每次大版本更新都会把签名换回官方版，那时要再跑一次。
+
+> 重签会中断你正在用的微信，所以这一步**永远要你自己确认**，别交给 AI 自动执行。
+
+### 历史消息
+
+微信把消息按时间切进 `message_0.db ~ message_8.db`。老分库的密钥，只有它被微信
+加载进内存之后才拿得到。所以第一次可能只抓到 `message_0`（通常只有最近几个月）。
+
+补的办法：在微信里把某个聊天往上翻到很早的消息，触发加载，再跑一次
+`bash bin/setup-keys.sh`。已有密钥的库会自动跳过，很快。
+
+补不上的分库会写进 `export/manifest.json` 的 `missing_shards`，**不会静默丢**。
+
+### 想一次抓全：重启拦截（推荐）
+
+`setup-keys.sh` 是对着一台已经跑起来的微信抓的，只能抓到「恰好被打开」的库。
+微信启动时才把全部库的连接一次建好，之后点收藏、点图片都不再走加密初始化——
+所以有 8 个库（企业微信、收藏、表情、附件索引等）永远抓不到。
+
+```bash
+bash bin/setup-keys.sh --deep
+```
+
+退出微信 → 正常拉起 → 启动瞬间冻结进程 → attach → 一次抓完 28 个库的密钥，
+顺带把公众号、朋友圈、收藏全解成明文。代价是微信重启一次（可能要扫码），数据不丢。
+
+抓完可以看 `~/WeChatData/PLAIN_REPORT.md`：29 个库逐个标了用途和解密状态。
+唯一的例外是 `migrate/unspportmsg.db`（0.1MB，只有真做手机迁移才会打开，没有内容）。
+
+### 机器上有两个微信号
+
+一个号一个目录：`.../xwechat_files/<wxid>_<4位>/db_storage`。不指定时按「文件最新」
+挑一个，但**老号刚同步过也可能比新号新**，容易解错号。
+
+所以检测到多个账号时，脚本会把全部候选打到终端，并写进 `~/WeChatData/state/accounts.json`：
+
+```
+[config] 发现 2 个微信账号目录，本次使用：work_0001
+         → work_0001  (2026/11/28 14:57:28)
+           life_0002  (2026/11/28 14:57:28)
+```
+
+解错了就显式指定：
+
+```bash
+WECHAT_ACCOUNT=life bash bin/setup-keys.sh --deep
+```
+
+`WECHAT_ACCOUNT` 填 wxid 或目录名都行（前缀匹配）。也可以写进
+`~/WeChatData/state/config.local.json` 的 `"account": "life"`，之后一直生效。
+
+**换号登录后一定要重跑一次** `--deep`：新号的文件是新的，但密钥是另一套。
+
+---
+
+## 拿到的东西长什么样
+
+```
+~/WeChatData/
+├── sessions/                    每个会话一个 Markdown（几百个，人直接读）
+├── export/
+│   ├── messages.jsonl           全量消息，一行一条（给程序读）
+│   └── manifest.json            清单：多少条、时间范围、缺哪个分库
+├── state/plain/                 解密后的 SQLite（想自己写 SQL 就用它）
+└── state/dbkeys.json            密钥，权限 600，绝不外传
+```
+
+JSONL 每行长这样：
+
+```json
+{"ts":1786280547,"time":"2026-08-09 21:02:27","session":"某某群",
+ "session_id":"48105017993@chatroom","kind":"群聊","who":"Lox",
+ "who_id":"wxid_xxx","type":"文本","text":"..."}
+```
+
+有了它，想做什么都行：
+
+- 丢给大模型：「这是我一年的群聊，帮我总结我在关注什么」
+- 导进 Notion / Obsidian / Excel
+- 写 SQL：`select session, count(*) from ... group by session order by 2 desc`
+- 做自己的检索、训练自己的分类器
+
+---
+
+## 可选：L2 提纯到 Obsidian
+
+```bash
+bash install.sh            # 不带 --core，会建库和分类模板
+node bin/sync.js           # 导出 + 分档 + 待办 + 主题 + 索引
+```
+
+只把提纯结果（待办、主题页、人物页）写进 Obsidian，几十 KB；原文留在本机。
+
+**档位规则是按行业场景定的，第一次一定有误判。** 打开 `~/WeChatData/groups_draft.md`
+改档位，再跑一次。详见 `references/optional-obsidian.md`。
+
+## 可选：L3 跨设备检索
+
+```bash
+node bin/build_index.js --rebuild
+node bin/mcp_server.js
+```
+
+建一个只读的 MCP 服务，让家里另一台电脑上的 AI 直接查这台机器的微信记录。
+客户端配置见 `references/mcp-clients.md`。
+
+索引覆盖 `message_0`~`message_8` 全部分库 + `biz_message_0`（公众号），也就是
+2018 年至今的聊天与公众号消息。重建索引前**先停掉正在跑的 MCP 服务**，否则
+SQLite 句柄冲突会把索引文件写坏。
+
+---
+
+## 几个必须知道的事
+
+**安全**：`state/dbkeys.json` 等于你全部聊天记录的钥匙，别发给任何人、别提交到 git。
+导出的明文放 iCloud 就等于上云——敏感内容要么不上云，要么先自己处理。
+
+**边界**：只能读**这台机器上已登录的你自己账号**。不能读别人的微信，不能绕过登录，
+不能读没加载进内存的库。这不是限制，这是它没有变成木马的原因。
+
+**不是全知**：图片和语音只保留 `[图片]` 占位，合并转发和引用的正文也拿不到。
+你要的是「信息」，不是「聊天记录备份」，这两者不一样。
+
+**会失效**：微信升级可能换加密参数或签名，届时抓密钥会失败，看
+`references/troubleshooting.md`。这类工具天然追着客户端跑，不承诺永久可用。
+
+**重签是可逆的，但要提前留备份**：`--resign` 会在动手前把官方版微信整包备份到
+`~/WeChatData/archive/WeChat.app.official-<版本>`（约 1.4GB，需要几十秒和足够磁盘）。
+想回到官方签名：
+
+```bash
+bash bin/setup-keys.sh --restore-app
+```
+
+已经 adhoc 过的 app 不会再备份（备份改过的包没有意义），所以**第一次重签前一定要让它备份成功**。
+万一没备份又想恢复，重装微信即可——聊天记录在 Containers 里，重装 app 不动数据。
+
+---
+
+## 目录里都是什么
+
+| 文件 | 给谁看 |
+|---|---|
+| `SKILL.md` | **给 AI 看**。装在 WorkBuddy / Claude Code 里，AI 读它就知道怎么帮你 |
+| `README.md` | 给人看（你正在读的） |
+| `references/principle.md` | 想改代码的人：加密格式、表结构、分库机制 |
+| `references/troubleshooting.md` | 卡住的人：按症状查，都是踩过的坑 |
+| `references/optional-obsidian.md` | L2：分档提纯与 Obsidian 同步 |
+| `references/mcp-clients.md` | L3：各客户端接 MCP 的写法 |
+
+---
+
+## 装成 Skill（可选）
+
+想让它变成 AI 的常驻能力，而不是每次翻文档：
+
+```bash
+# WorkBuddy
+cp -r wechat-memory-kit ~/.workbuddy/skills/
+
+# Claude Code
+cp -r wechat-memory-kit ~/.claude/skills/
+```
+
+之后直接说「帮我把微信聊天记录导出来」，AI 会自己按 L1 流程走。
+
+---
+
+## 更新日志
+
+**v1.3.2** — 修两个会把流程卡死的坑（mini 实测反馈）
+- `prepare_signing_basis` 的 mv 陷阱：旧副本删不掉时 `mv` 会把新包**塞进**旧包里
+  （mv 到已存在的目录），包根多出一个 `.app` 子目录，之后每次 `codesign` 都报
+  `unsealed contents present in the bundle root`，三种签法全废。
+  改成「先把旧目录移走（移不走就停）→ 就位 → 自检包根只有 Contents」
+- `grab_all.sh` 的 lldb 不退出：Python 侧已正常 detach，但 lldb CLI 卡在内核等待里，
+  前台 `wait` 把整条流水线吊死（实测挂了 17 分钟，而 key 早抓齐了）。
+  改成后台运行 + `采集秒数+60` 超时强杀，并保证微信一定从 STOP 恢复
+- 修 `✓ 重签完成（策略 ）` 里策略名空白
+
+**v1.3.1** — 重签在多台机器上都跑得过去
+- 修 `setup-keys.sh` 备份那步的变量拼接 bug：`$BAK（` 在 bash 3.2 下会被读成
+  变量名 `BAK（`，`set -u` 直接 unbound variable 退出。凡是 `$VAR` 紧跟全角标点的都改成 `${VAR}`
+- `/Applications/WeChat.app` 不可写（属主 root、无免密 sudo）时，自动复制一份官方包到
+  `~/Applications/WeChat.app` 再签。原版一个字节不动，不用 sudo
+- `--resign` 改成「三种签法依次试 + 每种真启动一次验证」：原样 `--deep` → 原样不 `--deep`
+  → 只留 `cs.*` 并删 `embedded.provisionprofile`。全失败自动还原官方版
+- 针对 macOS 26.3+ 的 `error 163`（签名有效但被 launchd 拒之门外）给出明确诊断
+- 退出微信不再依赖 Apple Events：`osascript` 被拦时自动降级 TERM → KILL
+- `--check` 补齐 lldb / app 可写 / 官方备份 / 已抓密钥数，不再只有签名两行
+- 抓密钥加 `CCKeyDerivationPBKDF` 断点：微信 4.1.10+ 有一批版本不缓存 key，
+  只给 passphrase，由 `bin/keypool.js` 按各库 salt 做 PBKDF2-HMAC-SHA512 派生
+- 新增 `bin/keypool.js`（页头校验 + 候选池 + 派生）、`bin/find_key.js`（单库找 key）
+
+**v1.3** — 一次抓全 29 个库
+- 第一环扩到「明文 + 索引」：`extract.sh` 完成后自动建索引并跑 `verify.js` 出 PASS/FAIL
+  （`--no-index` 可回到只要明文）
+- 新增 `bin/verify.js`：明文库数/可读性/索引条数/时间范围/年份分布/抽样正文，一次看全
+- 多账号加固：`WECHAT_ACCOUNT` 精确指定账号；检测到多个号时打印候选清单并写
+  `state/accounts.json`，不再静默按「文件最新」解错号
+- `--resign` 前自动备份官方版微信到 `base/WeChat.app.official-<版本>`，新增
+  `--restore-app` 还原；备份判据用「是否 adhoc 签名」而非 get-task-allow
+- 新增 `setup-keys.sh --deep`：重启微信并在启动瞬间冻结，一次抓齐全部库的密钥
+  （原来对着运行中的微信抓，只能拿到被首次打开的几个）
+- 新增 `decrypt_all.js`（批量解密全部库）、`match_keys.js`（按 SQLCipher 页头校验匹配密钥）、
+  `plain_report.js`（29 库覆盖率报告）
+- 索引纳入 `biz_message_0` 公众号消息，并修正公众号 XML 的 CDATA 解析
+  （不修的话 15 万条里 99.9% 会被判成空）
+- 新增 `state/skip_sessions.json`：按会话屏蔽 + 按消息标签精细过滤噪声通知
+- 修掉 `SELF` 写死的问题，换账号也能正确识别「自己发的消息」
+
+**v1.2** — 跨分库合并导出、清单增加 `missing_shards`、`--core` 精简安装
+
+**v1.1** — 密钥校验改看 SQLCipher 页头（原来比 `SQLite format 3` 会全部误判失败）

@@ -1,0 +1,412 @@
+#!/usr/bin/env node
+/*
+ * mcp_server.js - 把本地微信索引暴露成 MCP 工具，给另一台机器的 AI 用。
+ *
+ * 为什么要单独做个服务，而不是让 mini 直接读文件：
+ *   mini 上没有 node，也没有原文（原文在 Air 的 ~/WeChatData，不进 iCloud）。
+ *   所以由 Air 提供检索能力，mini 上的 WorkBuddy 连过来，像调用其他工具一样用。
+ *
+ * 安全边界：
+ *   - 只监听 Tailscale 地址，不绑 0.0.0.0，Wi-Fi/公网都进不来；
+ *   - 要 Bearer token，token 存在本地 state/mcp_token（600），不进任何笔记；
+ *   - 只读，没有任何写接口。
+ *
+ * 启动：node bin/mcp_server.js
+ * 接口：POST http://<tailscale-ip>:8799/mcp
+ */
+const http = require('http');
+const os = require('os');
+const fs = require('fs');
+const path = require('path');
+const { execFileSync } = require('child_process');
+const Database = require('better-sqlite3-multiple-ciphers');
+
+const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js');
+const { StreamableHTTPServerTransport } = require('@modelcontextprotocol/sdk/server/streamableHttp.js');
+const { z } = require('zod');
+
+const CFG = require('./config');
+
+const IDX_DB = path.join(CFG.DATA, 'index', 'search.db');
+const TOKEN_FILE = path.join(CFG.STATE, 'mcp_token');
+const ACCESS_LOG = path.join(CFG.STATE, 'mcp_access.log');
+/* 只监听 Tailscale 地址。为什么不用 0.0.0.0：
+ * 那样同一个 Wi-Fi 下的任何设备（包括访客）都能访问你的全部聊天记录，
+ * 而 Tailscale 地址只有你账号下的设备能路由到。
+ * 探测顺序：Tailscale CLI -> 本机 100.64.0.0/10 网卡 -> 仅本机回环。 */
+function detectBindAddress() {
+  if (process.env.WX_MCP_HOST) return process.env.WX_MCP_HOST;
+
+  const cli = [
+    '/Applications/Tailscale.app/Contents/MacOS/Tailscale',
+    '/usr/local/bin/tailscale',
+    '/opt/homebrew/bin/tailscale',
+    'tailscale',
+  ];
+  for (const c of cli) {
+    try {
+      const out = execFileSync(c, ['ip', '-4'], { encoding: 'utf8', timeout: 3000 }).trim();
+      const first = out.split('\n').map(s => s.trim()).filter(Boolean)[0];
+      if (first && /^\d+\.\d+\.\d+\.\d+$/.test(first)) return first;
+    } catch (e) { /* 没装 / 没登录，换下一个 */ }
+  }
+
+  /* CGNAT 段 100.64.0.0/10 是 Tailscale 的默认分配区间 */
+  const nets = os.networkInterfaces();
+  for (const list of Object.values(nets)) {
+    for (const a of list || []) {
+      if (a.family !== 'IPv4' || a.internal) continue;
+      const p = a.address.split('.').map(Number);
+      if (p[0] === 100 && p[1] >= 64 && p[1] <= 127) return a.address;
+    }
+  }
+
+  console.error('⚠️  没检测到 Tailscale，退化为只监听 127.0.0.1（其他设备连不上）。\n' +
+    '   想跨机使用请先装 Tailscale 并登录，或用 WX_MCP_HOST=你的IP 手动指定。');
+  return '127.0.0.1';
+}
+const HOST = detectBindAddress();
+const PORT = parseInt(process.env.WX_MCP_PORT || '8799', 10);
+
+/* ---------- token ---------- */
+if (!fs.existsSync(TOKEN_FILE)) {
+  fs.writeFileSync(TOKEN_FILE, require('crypto').randomBytes(24).toString('hex'), { mode: 0o600 });
+}
+const TOKEN = fs.readFileSync(TOKEN_FILE, 'utf8').trim();
+
+/* ---------- db ---------- */
+if (!fs.existsSync(IDX_DB)) {
+  console.error('索引不存在，先跑 node bin/build_index.js --rebuild');
+  process.exit(1);
+}
+const db = new Database(IDX_DB, { readonly: true, fileMustExist: true });
+
+const COLS = 'id, session_id, session, kind, tier, is_group, ts, ts_text, sender, body';
+
+/* 命中词前后各取 40 字，方便 AI 判断相关性而不用整段读 */
+function snippet(body, term) {
+  const i = term ? body.toLowerCase().indexOf(term.toLowerCase()) : -1;
+  if (i < 0) return body.slice(0, 110);
+  const a = Math.max(0, i - 34), b = Math.min(body.length, i + term.length + 46);
+  return (a > 0 ? '…' : '') + body.slice(a, b) + (b < body.length ? '…' : '');
+}
+
+function dayStart(s) {
+  const m = String(s).match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (!m) return null;
+  return Math.floor(new Date(+m[1], +m[2] - 1, +m[3], 0, 0, 0).getTime() / 1000);
+}
+function dayEnd(s) {
+  const m = String(s).match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (!m) return null;
+  return Math.floor(new Date(+m[1], +m[2] - 1, +m[3], 23, 59, 59).getTime() / 1000);
+}
+
+/* ---------- tools ---------- */
+const server = new McpServer({ name: 'wechat-archive', version: '1.0.0' });
+
+server.registerTool('wechat_search', {
+  title: '搜索微信聊天记录',
+  annotations: { readOnlyHint: true },
+  description:
+    '在全部微信聊天记录里按关键词检索（已解密到本地，含 2018 年至今全部历史与公众号消息）。' +
+    '支持多个关键词（空格分隔），返回时间、会话、发送者、命中片段。' +
+    '拿到结果后可用 wechat_context 取某条消息前后的对话。',
+  inputSchema: {
+    query: z.string().describe('关键词，多个用空格分隔。中文两字词也可以，如「氨糖 库存」'),
+    mode: z.enum(['all', 'any']).optional().describe('all=同时包含所有词（默认），any=包含任一'),
+    session: z.string().optional().describe('只搜会话名或发送者包含该词的记录'),
+    since: z.string().optional().describe('起始日期 YYYY-MM-DD'),
+    until: z.string().optional().describe('截止日期 YYYY-MM-DD'),
+    tier: z.array(z.string()).optional().describe('限定档位：full(工作) learn(学习) digest(趋势) life(生活) 待定'),
+    limit: z.number().int().min(1).max(60).optional().describe('返回条数，默认 20'),
+  },
+}, async (a) => {
+  const terms = String(a.query || '').trim().split(/\s+/).filter(Boolean);
+  if (!terms.length) return { content: [{ type: 'text', text: '请给出关键词' }] };
+
+  const where = [];
+  const params = [];
+  const join = a.mode === 'any' ? ' OR ' : ' AND ';
+  where.push('(' + terms.map(() => 'body LIKE ?').join(join) + ')');
+  terms.forEach(t => params.push('%' + t + '%'));
+
+  if (a.session) { where.push('(session LIKE ? OR sender LIKE ?)'); params.push('%' + a.session + '%', '%' + a.session + '%'); }
+  const s1 = a.since && dayStart(a.since), s2 = a.until && dayEnd(a.until);
+  if (s1) { where.push('ts >= ?'); params.push(s1); }
+  if (s2) { where.push('ts <= ?'); params.push(s2); }
+  if (a.tier && a.tier.length) { where.push(`tier IN (${a.tier.map(() => '?').join(',')})`); params.push(...a.tier); }
+
+  const limit = a.limit || 20;
+  const sql = `SELECT ${COLS} FROM messages WHERE ${where.join(' AND ')} ORDER BY ts DESC LIMIT ?`;
+  const rows = db.prepare(sql).all(...params, limit);
+  const total = db.prepare(`SELECT count(*) c FROM messages WHERE ${where.join(' AND ')}`).get(...params).c;
+
+  if (!rows.length) {
+    return { content: [{ type: 'text', text: `没有找到包含「${terms.join(' ')}」的记录。` }] };
+  }
+  const out = rows.map(r => ({
+    id: r.id,
+    time: r.ts_text,
+    session: r.session,
+    tier: r.tier,
+    sender: r.sender,
+    snippet: snippet(r.body, terms[0]),
+  }));
+  return {
+    content: [{
+      type: 'text',
+      text: `共 ${total} 条命中，显示最近 ${rows.length} 条：\n` + JSON.stringify(out, null, 1),
+    }],
+  };
+});
+
+server.registerTool('wechat_context', {
+  title: '取某条消息的上下文',
+  annotations: { readOnlyHint: true },
+  description: '给一个消息 id（来自 wechat_search 的结果），返回同一会话中它前后各若干条消息，按时间顺序。',
+  inputSchema: {
+    id: z.number().int().describe('消息 id'),
+    before: z.number().int().min(0).max(30).optional().describe('往前几条，默认 8'),
+    after: z.number().int().min(0).max(30).optional().describe('往后几条，默认 8'),
+  },
+}, async (a) => {
+  const m = db.prepare(`SELECT ${COLS} FROM messages WHERE id = ?`).get(a.id);
+  if (!m) return { content: [{ type: 'text', text: '找不到该消息 id' }] };
+
+  const nb = a.before == null ? 8 : a.before;
+  const na = a.after == null ? 8 : a.after;
+  const before = nb ? db.prepare(
+    `SELECT ${COLS} FROM messages WHERE session_id = ? AND (ts < ? OR (ts = ? AND id < ?))
+     ORDER BY ts DESC, id DESC LIMIT ?`).all(m.session_id, m.ts, m.ts, m.id, nb).reverse() : [];
+  const after = na ? db.prepare(
+    `SELECT ${COLS} FROM messages WHERE session_id = ? AND (ts > ? OR (ts = ? AND id > ?))
+     ORDER BY ts ASC, id ASC LIMIT ?`).all(m.session_id, m.ts, m.ts, m.id, na) : [];
+
+  const line = r => `[${r.ts_text}] ${r.sender}: ${r.body.slice(0, 300)}` + (r.id === m.id ? '   ←本条' : '');
+  const text = `会话：${m.session}（${m.kind}｜${m.tier}）\n` +
+    [...before, m, ...after].map(line).join('\n');
+  return { content: [{ type: 'text', text }] };
+});
+
+server.registerTool('wechat_sessions', {
+  title: '列出会话',
+  annotations: { readOnlyHint: true },
+  description: '按消息量排序列出会话，可按名称关键词或档位过滤。用于了解"和谁聊过"、"哪个群在聊这个"。',
+  inputSchema: {
+    match: z.string().optional().describe('会话名包含该词'),
+    tier: z.string().optional().describe('档位：full learn digest life skip 待定'),
+    limit: z.number().int().min(1).max(100).optional().describe('默认 30'),
+  },
+}, async (a) => {
+  const where = [];
+  const params = [];
+  if (a.match) { where.push('session LIKE ?'); params.push('%' + a.match + '%'); }
+  if (a.tier) { where.push('tier = ?'); params.push(a.tier); }
+  const sql = `SELECT session, session_id, tier, kind, count(*) n, max(ts_text) last
+               FROM messages ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+               GROUP BY session_id ORDER BY n DESC LIMIT ?`;
+  const rows = db.prepare(sql).all(...params, a.limit || 30);
+  return { content: [{ type: 'text', text: JSON.stringify(rows, null, 1) }] };
+});
+
+/* ---------- 人物视图 ----------
+ * 为什么按 wxid 而不是名字聚合：同一个人在不同群显示不同群昵称，
+ * 不同人也可能重名。sender_id 是微信内部的 wxid，跨群唯一。
+ * 覆盖率 99.3%（剩下 0.7% 是系统消息/推送，本来就不该算到人头上）。 */
+let NAME_MAP = {};
+try { NAME_MAP = JSON.parse(fs.readFileSync(path.join(CFG.STATE, 'name_map.json'), 'utf8')); } catch (e) {}
+const SELF_ID = CFG.SELF || '';
+
+function personCandidates(q) {
+  const key = String(q).trim().toLowerCase();
+  const out = [];
+  for (const [wxid, v] of Object.entries(NAME_MAP)) {
+    if (wxid === SELF_ID) continue;
+    const names = [v.n, v.r, v.k, v.a].filter(Boolean).map(x => String(x).toLowerCase());
+    if (!names.some(n => n.includes(key)) && !wxid.toLowerCase().includes(key)) continue;
+    const c = db.prepare('SELECT count(*) c, max(ts_text) last FROM messages WHERE sender_id = ?').get(wxid);
+    if (!c.c) continue;
+    const rooms = db.prepare(
+      'SELECT session FROM messages WHERE sender_id = ? GROUP BY session_id ORDER BY count(*) DESC LIMIT 4'
+    ).all(wxid).map(r => r.session);
+    out.push({ wxid, name: v.n || v.k || v.r || wxid, count: c.c, last: c.last, rooms });
+  }
+  out.sort((a, b) => b.count - a.count);
+  return out.slice(0, 12);
+}
+
+server.registerTool('wechat_person', {
+  title: '按人聚合发言',
+  annotations: { readOnlyHint: true },
+  description:
+    '把一个人在全部会话里的发言聚合起来（私聊 + 他待的所有群），按 wxid 精确识别，不受群昵称影响。' +
+    '两种用法：① 只给 name 模糊找人，返回候选和各自的活跃情况；' +
+    '② 给 wxid 取发言明细。用于了解某人最近在交代什么、关注什么、说话与决策习惯。',
+  inputSchema: {
+    name: z.string().optional().describe('姓名、备注或微信号的任意片段，用于模糊找人'),
+    wxid: z.string().optional().describe('精确 wxid，来自 name 查询返回的候选'),
+    since: z.string().optional().describe('起始日期 YYYY-MM-DD'),
+    until: z.string().optional().describe('截止日期 YYYY-MM-DD'),
+    scope: z.enum(['all', 'private', 'group']).optional().describe('只看私聊/只看群聊，默认全部'),
+    limit: z.number().int().min(1).max(200).optional().describe('返回最近多少条，默认 40'),
+  },
+}, async (a) => {
+  let target = a.wxid;
+
+  if (!target) {
+    if (!a.name) return { content: [{ type: 'text', text: '请给出 name（模糊）或 wxid（精确）' }] };
+    const list = personCandidates(a.name);
+    if (!list.length) {
+      return { content: [{ type: 'text', text: `没有找到名字含「${a.name}」且有发言记录的人。` }] };
+    }
+    if (list.length > 1) {
+      const lines = list.map((c, i) =>
+        `${i + 1}. ${c.name}　wxid: ${c.wxid}　${c.count} 条　最近 ${c.last}\n   常在：${c.rooms.join('、')}`
+      ).join('\n');
+      return {
+        content: [{
+          type: 'text',
+          text: `找到 ${list.length} 个可能的人，选定后用 wxid 再查一次：\n${lines}`,
+        }],
+      };
+    }
+    target = list[0].wxid;
+  }
+
+  const v = NAME_MAP[target] || {};
+  const dispName = v.n || v.k || v.r || target;
+
+  const where = ['sender_id = ?'];
+  const params = [target];
+  if (a.scope === 'group') where.push('is_group = 1');
+  if (a.scope === 'private') where.push('is_group = 0');
+  const s1 = a.since && dayStart(a.since), s2 = a.until && dayEnd(a.until);
+  if (s1) { where.push('ts >= ?'); params.push(s1); }
+  if (s2) { where.push('ts <= ?'); params.push(s2); }
+  const w = where.join(' AND ');
+
+  const span = db.prepare(`SELECT count(*) c, min(ts_text) a, max(ts_text) b FROM messages WHERE ${w}`).get(...params);
+  if (!span.c) {
+    return { content: [{ type: 'text', text: `${dispName} 在该条件下没有发言记录。` }] };
+  }
+
+  const dist = db.prepare(
+    `SELECT session, kind, count(*) n, max(ts_text) last FROM messages WHERE ${w}
+     GROUP BY session_id ORDER BY n DESC`
+  ).all(...params);
+
+  const rows = db.prepare(
+    `SELECT ts_text, session, is_group, body FROM messages WHERE ${w} ORDER BY ts DESC LIMIT ?`
+  ).all(...params, a.limit || 40);
+
+  const summary = [
+    `人物：${dispName}（wxid: ${target}${v.a ? '，微信号 ' + v.a : ''}）`,
+    `发言：${span.c} 条，时间跨度 ${span.a} ~ ${span.b}`,
+    `分布：${dist.length} 个会话`,
+    ...dist.slice(0, 10).map(d => `  - ${d.session}（${d.kind}）${d.n} 条，最近 ${d.last}`),
+    dist.length > 10 ? `  …另有 ${dist.length - 10} 个会话` : '',
+    '',
+    `最近 ${rows.length} 条发言（倒序）：`,
+    ...rows.map(r => `[${r.ts_text}]${r.is_group ? '【群】' : '【私聊】'} ${r.session}: ${r.body.slice(0, 240)}`),
+  ].filter(Boolean).join('\n');
+
+  return { content: [{ type: 'text', text: summary }] };
+});
+
+server.registerTool('wechat_stats', {
+  title: '微信数据概览',
+  annotations: { readOnlyHint: true },
+  description: '返回索引覆盖的时间范围、总条数、各档位分布、消息量最大的会话。',
+  inputSchema: {},
+}, async () => {
+  const span = db.prepare('SELECT min(ts_text) a, max(ts_text) b, count(*) c FROM messages').get();
+  const tiers = db.prepare('SELECT tier, count(*) c FROM messages GROUP BY tier ORDER BY c DESC').all();
+  const top = db.prepare('SELECT session, tier, count(*) n FROM messages GROUP BY session_id ORDER BY n DESC LIMIT 10').all();
+  return {
+    content: [{
+      type: 'text',
+      text: JSON.stringify({ 总量: span.c, 时间范围: [span.a, span.b], 档位: tiers, 最大会话: top }, null, 1),
+    }],
+  };
+});
+
+/* ---------- http ---------- */
+/* 访问日志：只记来源 IP、方法、是否放行、工具名。
+ * 目的是能确认"mini 到底连上没有"，不记任何聊天内容。 */
+function logAccess(ip, method, pathname, ok, tool, note) {
+  const d = new Date();
+  const p = n => String(n).padStart(2, '0');
+  const stamp = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ` +
+    `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  const line = [
+    stamp,
+    ip,
+    method,
+    pathname,
+    ok ? 'OK' : 'DENY',
+    tool || '-',
+    note || '',
+  ].join('\t');
+  try { fs.appendFileSync(ACCESS_LOG, line + '\n'); } catch (e) {}
+  console.log('[access] ' + line);
+}
+
+function authorized(req, url) {
+  const h = req.headers.authorization || '';
+  if (h.startsWith('Bearer ') && h.slice(7) === TOKEN) return true;
+  return url.searchParams.get('token') === TOKEN;
+}
+
+const httpServer = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://' + (req.headers.host || 'localhost'));
+  const ip = (req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+
+  if (url.pathname === '/health') {
+    logAccess(ip, req.method, '/health', true, '-', '健康检查');
+    res.writeHead(200, { 'content-type': 'application/json' });
+    return res.end(JSON.stringify({ ok: true, count: db.prepare('SELECT count(*) c FROM messages').get().c }));
+  }
+
+  if (url.pathname !== '/mcp') { res.writeHead(404); return res.end('not found'); }
+  if (!authorized(req, url)) {
+    logAccess(ip, req.method, '/mcp', false, '-', 'token 不对');
+    res.writeHead(401, { 'content-type': 'application/json' });
+    return res.end('{"error":"unauthorized"}');
+  }
+
+  if (req.method !== 'POST') { res.writeHead(405); return res.end('method not allowed'); }
+
+  let raw = '';
+  for await (const chunk of req) raw += chunk;
+  let body;
+  try { body = raw ? JSON.parse(raw) : undefined; } catch (e) {
+    logAccess(ip, req.method, '/mcp', true, '-', 'JSON 解析失败');
+    res.writeHead(400, { 'content-type': 'application/json' });
+    return res.end('{"jsonrpc":"2.0","error":{"code":-32700,"message":"parse error"},"id":null}');
+  }
+
+  const tool = body && body.method === 'tools/call' && body.params ? body.params.name : (body && body.method) || '-';
+  logAccess(ip, req.method, '/mcp', true, tool);
+
+  /* 无状态模式：每个请求一个 transport，不保存会话。
+   * 这样服务重启、mini 断线重连都不需要重新握手。 */
+  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+  res.on('close', () => transport.close());
+  await server.connect(transport);
+  await transport.handleRequest(req, res, body);
+});
+
+httpServer.listen(PORT, HOST, () => {
+  /* 把实际监听地址写下来：Obsidian 插件要探活，但它猜不到绑的是哪个地址
+   * （绑 Tailscale IP 时 127.0.0.1 是连不上的）。 */
+  try {
+    fs.writeFileSync(path.join(CFG.STATE, 'mcp_addr'), `${HOST}:${PORT}`);
+  } catch (e) { /* 写不了不影响服务本身 */ }
+  console.log(`微信检索 MCP 已启动：http://${HOST}:${PORT}/mcp`);
+  console.log(`索引 ${db.prepare('SELECT count(*) c FROM messages').get().c} 条，只读，仅 Tailscale 可达`);
+});
+
+function shutdown() { try { db.close(); } catch (e) {} process.exit(0); }
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);

@@ -1,0 +1,23 @@
+{
+  "name": "wechat-memory-kit",
+  "version": "1.3.2",
+  "description": "把 macOS 微信 4.x 的聊天记录解密导出成明文（Markdown / JSONL / SQLite）",
+  "license": "MIT",
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "setup": "bash install.sh",
+    "setup:core": "bash install.sh --core",
+    "keys": "bash bin/setup-keys.sh",
+    "extract": "bash bin/extract.sh",
+    "sync": "bash bin/sync.sh",
+    "start": "node bin/mcp_server.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "better-sqlite3-multiple-ciphers": "^13.2.0",
+    "zod": "^4.6.7"
+  }
+}

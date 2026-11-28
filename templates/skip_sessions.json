@@ -1,0 +1,26 @@
+{
+  "_note": "不索引、不导出到 Obsidian 的会话。ids 按 session_id 前缀匹配（公众号改名也不失效），names 按显示名精确匹配（兜底）。noise 为按消息正文首标签的精细过滤，用于好坏混装的通道（如「服务通知」）。",
+  "_howto": "想屏蔽某个会话：先在索引里查它的 session_id，例如 sqlite3 ~/WeChatData/index/search.db \"select distinct session_id,session from messages where session like '%关键词%';\" 然后把 session_id 填进 ids。改完跑 node bin/build_index.js --rebuild。",
+  "_updated": "",
+  "ids": [],
+  "names": [],
+  "noise": {
+    "notifymessage": [
+      "文章群发通知",
+      "文章发布通知",
+      "商家投诉审核结果通知",
+      "小程序体验成员申请",
+      "代码发布审核结果",
+      "邀请你加好友",
+      "订单评价提醒",
+      "用餐评价提醒",
+      "就诊满意度评价提醒",
+      "自动确认收货通知",
+      "即将自动确认收货提醒",
+      "商品发货通知",
+      "订单状态通知",
+      "关于微信小店商品诊断存在异常的通知",
+      "直播开播提醒"
+    ]
+  }
+}
