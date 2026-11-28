@@ -1,5 +1,9 @@
 # 微信记忆工具包
 
+[![Release](https://img.shields.io/github/v/release/sevenzgh/wechat-memory-kit)](https://github.com/sevenzgh/wechat-memory-kit/releases/latest)
+[![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-macOS%2012%2B-lightgrey)](#装之前确认三件事)
+
 **把 macOS 微信 4.x 的聊天记录，导出成你自己能读的明文。**
 
 这是一件看起来简单、实际很难的事：微信的本地数据库是 SQLCipher 加密的，每个库一把独立密钥，
@@ -34,11 +38,53 @@ Xcode 命令行工具建议装（`xcode-select --install`），抓密钥时要�
 
 ---
 
-## 五步跑通（L1）
+## 怎么拿到这个包
+
+四种方式，选一种即可。**这套东西的内核是 bash + node 脚本，不依赖任何 AI 工具**；
+后两种只是让 AI 替你看报错、判断分支，跑的还是同一批命令。
+
+### ① 下载 zip（最省事）
+
+到 [Releases](https://github.com/sevenzgh/wechat-memory-kit/releases/latest) 下载
+`wechat-memory-kit-v1.3.2.zip` 解压即可。压缩包里的文件名带 UTF-8 标志位，
+**Windows 解压也不会乱码**。
+
+### ② git clone（想跟着更新）
 
 ```bash
 git clone https://github.com/sevenzgh/wechat-memory-kit.git
-cd wechat-memory-kit
+```
+
+### ③ 当 Skill 用：WorkBuddy / Claude Code
+
+clone 之后把整个目录放进对应宿主的 skills 目录：
+
+| 宿主 | 放哪里 |
+|---|---|
+| WorkBuddy | `~/.workbuddy/skills/wechat-memory-kit/` |
+| Claude Code | `~/.claude/skills/wechat-memory-kit/` |
+
+放好后直接说「帮我把微信聊天记录导出来」，它会自己读 `SKILL.md` 并按需加载
+`references/` 下的排查手册。
+
+### ④ 当 Skill 用：Codex
+
+Codex 认的也是 `SKILL.md` 这套格式，但**目录不一样**：
+
+| 范围 | 路径 |
+|---|---|
+| 个人（跨仓库通用） | `~/.agents/skills/wechat-memory-kit/` |
+| 只在某个仓库里 | `<仓库根>/.agents/skills/wechat-memory-kit/` |
+
+注意不是 `~/.codex/skills/`——放那儿在 `/skills` 里看不到。也可以不装 skill，
+clone 后直接说「读一下 README 和 SKILL.md，帮我把微信记录导出来」。
+
+---
+
+## 五步跑通（L1）
+
+```bash
+cd wechat-memory-kit        # 或解压出来的目录
 bash install.sh --core      # 1. 环境 + 依赖 + 目录（不建 Obsidian 库）
 bash bin/setup-keys.sh      # 2. 抓密钥（最容易卡住，见下）
 bash bin/extract.sh         # 3. 导出明文
@@ -219,14 +265,12 @@ bash bin/setup-keys.sh --restore-app
 
 ## 装成 Skill（可选）
 
-想让它变成 AI 的常驻能力，而不是每次翻文档：
+想让 AI 常驻调用而不是每次翻文档，按上文「怎么拿到这个包」的 ③④ 放对目录即可：
 
 ```bash
-# WorkBuddy
-cp -r wechat-memory-kit ~/.workbuddy/skills/
-
-# Claude Code
-cp -r wechat-memory-kit ~/.claude/skills/
+cp -r wechat-memory-kit ~/.workbuddy/skills/     # WorkBuddy
+cp -r wechat-memory-kit ~/.claude/skills/        # Claude Code
+cp -r wechat-memory-kit ~/.agents/skills/        # Codex（注意不是 ~/.codex/skills/）
 ```
 
 之后直接说「帮我把微信聊天记录导出来」，AI 会自己按 L1 流程走。
