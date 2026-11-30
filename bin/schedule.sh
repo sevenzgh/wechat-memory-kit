@@ -15,9 +15,12 @@ set -u
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 GUARD="$ROOT/bin/sync_guard.sh"
+MCPLAUNCH="$ROOT/bin/mcp.sh"
 PLIST_DIR="$HOME/Library/LaunchAgents"
 LABEL="com.wechat-memory.sync"
 PLIST="$PLIST_DIR/$LABEL.plist"
+LABEL_MCP="com.wechat-memory.mcp"
+PLIST_MCP="$PLIST_DIR/$LABEL_MCP.plist"
 DOMAIN="gui/$(id -u)"
 DEFAULT_SECS=900
 
@@ -67,6 +70,82 @@ status_now() {
       "select ifnull(datetime(max(ts),'unixepoch','localtime'),'-')||' | '||count(*)||' 条' from messages;" 2>/dev/null)
     say "索引现状 : ${ROW:-读不到}"
   fi
+
+  say ""
+  say "== 检索服务 =="
+  if launchctl print "$DOMAIN/$LABEL_MCP" >/dev/null 2>&1; then
+    say "装载     : 是（KeepAlive，挂了会自动拉起）"
+    lsof -nP -iTCP:8799 -sTCP:LISTEN 2>/dev/null | awk 'NR>1{print "监听     : "$9}'
+  elif [ -f "$PLIST_MCP" ]; then
+    say "装载     : 配置文件在但没装进 launchd，跑 bash bin/schedule.sh --install-mcp"
+  else
+    say "装载     : 未交给 launchd（靠 Obsidian 插件保活）"
+    lsof -nP -iTCP:8799 -sTCP:LISTEN 2>/dev/null | awk 'NR>1{print "当前监听 : "$9}'
+  fi
+}
+
+install_mcp() {
+  [ -f "$MCPLAUNCH" ] || die "找不到 $MCPLAUNCH（工具包不完整）"
+  mkdir -p "$PLIST_DIR" "$ROOT/logs" || die "建不了目录"
+
+  cat > "$PLIST_MCP" <<PLISTEOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${LABEL_MCP}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>${MCPLAUNCH}</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>${ROOT}</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key>
+    <string>${HOME}</string>
+    <key>LANG</key>
+    <string>en_US.UTF-8</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardOutPath</key>
+  <string>${ROOT}/logs/mcp.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>${ROOT}/logs/mcp.err.log</string>
+</dict>
+</plist>
+PLISTEOF
+
+  plutil -lint "$PLIST_MCP" >/dev/null 2>&1 || die "plist 格式校验失败：$PLIST_MCP"
+
+  # 接管前先清掉「谁在手动跑」的野进程，否则新进程会 EADDRINUSE 反复重启
+  if lsof -nP -iTCP:8799 -sTCP:LISTEN >/dev/null 2>&1; then
+    say "8799 上已有进程在跑，先清掉再交给 launchd"
+    pkill -f "bin/mcp_server.js" 2>/dev/null
+    sleep 1
+  fi
+
+  launchctl bootout "$DOMAIN/$LABEL_MCP" 2>/dev/null
+  if launchctl bootstrap "$DOMAIN" "$PLIST_MCP" 2>/dev/null; then
+    say "✓ 检索服务已交给 launchd：挂了自动拉起，Tailscale 起来自动补绑"
+    say "  日志：$ROOT/logs/mcp.out.log"
+    return 0
+  fi
+  rm -f "$PLIST_MCP"
+  say "✗ 检索服务的 launchd 也没装上（同样的 error 5）"
+  say "  受限 shell 里装 = 换真终端；真终端也不行 = 靠 Obsidian 插件保活"
+  return 1
 }
 
 case "${1:---install}" in
@@ -145,13 +224,27 @@ PLISTEOF
 
     say ""
     say "提醒：如果 Obsidian 里的 wechat-sync 插件还开着自动同步，两边会撞车。"
-    say "      把插件间隔调到很大（比如 1440），或者只留它看住 MCP 服务。"
+    say "      guard 有互斥锁，后来者会跳过，不会写坏索引；要彻底清静就把插件间隔调大。"
+    say ""
+    install_mcp || true
+    ;;
+
+  --install-mcp)
+    install_mcp
+    ;;
+
+  --uninstall-mcp)
+    launchctl bootout "$DOMAIN/$LABEL_MCP" 2>/dev/null
+    rm -f "$PLIST_MCP"
+    say "✓ 已移除检索服务的 launchd 托管（数据不动）"
     ;;
 
   --uninstall)
     launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null
     rm -f "$PLIST"
-    say "✓ 已移除定时同步（数据不动，索引保持现状）"
+    launchctl bootout "$DOMAIN/$LABEL_MCP" 2>/dev/null
+    rm -f "$PLIST_MCP"
+    say "✓ 已移除定时同步与检索服务托管（数据不动，索引保持现状）"
     ;;
 
   --status)
@@ -168,9 +261,11 @@ PLISTEOF
     ;;
 
   -h|--help|*)
-    say "用法：bash bin/schedule.sh [--install [秒] | --status | --run | --uninstall]"
-    say "  --install    默认 900 秒（15 分钟）+ 开机自动跑"
-    say "  --status     看是否装载、上一轮结果、索引最新时间"
-    say "  --run        立刻同步一次"
+    say "用法：bash bin/schedule.sh [--install [秒] | --install-mcp | --status | --run | --uninstall]"
+    say "  --install      默认 900 秒（15 分钟）+ 开机自动跑，并顺带托管检索服务"
+    say "  --install-mcp  只托管检索服务（KeepAlive，Tailscale 起来自动补绑）"
+    say "  --status       看装载状态、上一轮结果、索引最新时间、检索服务监听"
+    say "  --run          立刻同步一次"
+    say "  --uninstall    两个都卸掉"
     ;;
 esac

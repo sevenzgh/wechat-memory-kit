@@ -182,6 +182,11 @@ module.exports = class WeChatSyncPlugin extends Plugin {
   /* 检索服务保活：探一次 /health，没起来就 detached 拉起来。
    * detached + unref 让它脱离 Obsidian 的进程组，Obsidian 关了也不会带走它。 */
   ensureMcp() {
+    // 交给 launchd 托管了就不要再插手：两边都拉会互相撞端口，
+    // launchd 那边有 KeepAlive，挂了它自己会重启。
+    const launchdPlist = path.join(os.homedir(), 'Library', 'LaunchAgents', 'com.wechat-memory.mcp.plist');
+    if (fs.existsSync(launchdPlist)) return;
+
     // 冷却：健康检查失败时别每一拍都拉起一个新的，会堆一堆 node 进程
     const now = Date.now();
     if (now < (this._mcpNext || 0)) return;

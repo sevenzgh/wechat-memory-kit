@@ -279,6 +279,16 @@ cp -r wechat-memory-kit ~/.agents/skills/        # Codex（注意不是 ~/.codex
 
 ## 更新日志
 
+**v1.3.6** — 检索服务交给 launchd 托管，不再靠"有人开着 Obsidian"续命
+- 新增 `bin/mcp.sh` + `com.wechat-memory.mcp` 这个 LaunchAgent：`KeepAlive`，进程挂了
+  自动拉起，开机就起，跟 Obsidian 开没开没关系
+- `mcp_server.js` 不再写死 Tailscale IP：自动扫 `100.64.0.0/10` 网段认地址，
+  换机器/换 tailnet/IP 变了都能自己认出来
+- `bash bin/schedule.sh --install` 现在一次装两个（定时同步 + 检索服务）；
+  另有 `--install-mcp` / `--uninstall-mcp` 单独管检索服务，`--status` 会显示端口监听
+- 装检索服务前会先清掉手动跑的野进程，避免 `EADDRINUSE` 无限重启
+- 插件发现 launchd 已托管检索服务就不再自己 spawn（两边拉会撞端口）
+
 **v1.3.5** — MCP 检索服务不再被 Tailscale 的开关牵着走
 - 以前 `mcp_server.js` 启动时直接 bind `100.101.85.60`（Tailscale IP），
   Tailscale 没起来就 `EADDRNOTAVAIL` 退出。表现：**Tailscale 一断，mini 再也连不上，

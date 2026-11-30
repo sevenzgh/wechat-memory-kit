@@ -36,7 +36,6 @@ const CFG = require('./config');
 const IDX_DB = path.join(CFG.DATA, 'index', 'search.db');
 const TOKEN_FILE = path.join(CFG.STATE, 'mcp_token');
 const ACCESS_LOG = path.join(CFG.STATE, 'mcp_access.log');
-const HOST = process.env.WX_MCP_HOST || '100.101.85.60';
 const PORT = parseInt(process.env.WX_MCP_PORT || '8799', 10);
 
 /* ---------- token ---------- */
@@ -391,19 +390,46 @@ function ifaceHas(ip) {
   return Object.values(nis).some(list => list && list.some(i => i.address === ip));
 }
 
-async function ensurePublic() {
-  if (listeners.has(HOST)) {
-    if (!ifaceHas(HOST)) {
-      try { listeners.get(HOST).close(); } catch (e) { /* ignore */ }
-      listeners.delete(HOST);
-      console.log(`[mcp] ${HOST} 从网卡上消失了（Tailscale 断了），暂停对外监听，等它回来`);
+/* Tailscale 的地址段是 100.64.0.0/10。不写死具体 IP：
+ * 换机器、换 tailnet、IP 变了都能自己认出来。 */
+function tailscaleIps() {
+  const nis = require('os').networkInterfaces();
+  const out = [];
+  for (const list of Object.values(nis)) {
+    for (const i of list || []) {
+      if (i.family !== 'IPv4' && i.family !== 4) continue;
+      const [a, b] = i.address.split('.').map(Number);
+      if (a === 100 && b >= 64 && b <= 127) out.push(i.address);
     }
-    return;
   }
-  if (!ifaceHas(HOST)) return; // 地址还没出现，安静等着
-  const r = await listenOn(HOST);
-  if (r.ok) console.log(`[mcp] ✓ 对外已就绪：http://${HOST}:${PORT}/mcp`);
-  else console.error(`[mcp] 绑定 ${HOST} 失败：${r.code || r.msg}`);
+  return out;
+}
+
+/* 要对外绑哪些地址：显式指定就只绑它，否则自动认所有 Tailscale 地址 */
+function targets() {
+  return process.env.WX_MCP_HOST ? [process.env.WX_MCP_HOST] : tailscaleIps();
+}
+
+async function ensurePublic() {
+  const want = new Set(targets());
+
+  // 已经绑了但地址没了 → 关掉
+  for (const [addr, s] of [...listeners]) {
+    if (addr === '127.0.0.1') continue;
+    if (!want.has(addr) || !ifaceHas(addr)) {
+      try { s.close(); } catch (e) { /* ignore */ }
+      listeners.delete(addr);
+      console.log(`[mcp] ${addr} 下线（网卡上没了），暂停对外监听，等它回来`);
+    }
+  }
+
+  // 想要的地址出现了但还没绑 → 补绑
+  for (const addr of want) {
+    if (listeners.has(addr) || !ifaceHas(addr)) continue;
+    const r = await listenOn(addr);
+    if (r.ok) console.log(`[mcp] ✓ 对外已就绪：http://${addr}:${PORT}/mcp`);
+    else console.error(`[mcp] 绑定 ${addr} 失败：${r.code || r.msg}`);
+  }
 }
 
 (async () => {

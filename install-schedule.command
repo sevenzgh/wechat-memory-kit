@@ -5,8 +5,9 @@
 # AI Agent / 受限 shell 里执行 bootstrap 会被拒（Bootstrap failed: 5），
 # 换到真终端里同样的命令就能装上。
 #
-# 装上之后：开机登录立刻补一次，之后每 15 分钟一次，
-# 不再依赖 Obsidian 是否开着。
+# 装上之后：
+#   1. 每 15 分钟同步一次，开机登录立刻补一次（不依赖 Obsidian 是否开着）
+#   2. 检索服务交给 launchd 常驻（KeepAlive），Tailscale 起来自动补绑对外地址
 
 cd "$(dirname "$0")" || exit 1
 
