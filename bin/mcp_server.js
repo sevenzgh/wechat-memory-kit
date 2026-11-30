@@ -7,15 +7,21 @@
  *   所以由 Air 提供检索能力，mini 上的 WorkBuddy 连过来，像调用其他工具一样用。
  *
  * 安全边界：
- *   - 只监听 Tailscale 地址，不绑 0.0.0.0，Wi-Fi/公网都进不来；
+ *   - 本机永远只绑 127.0.0.1；对外只绑 Tailscale 地址，不绑 0.0.0.0，Wi-Fi/公网都进不来；
  *   - 要 Bearer token，token 存在本地 state/mcp_token（600），不进任何笔记；
  *   - 只读，没有任何写接口。
+ *
+ * 2026-11-30：Tailscale 没起来时不再「起不来就死」——
+ *   先把 127.0.0.1 绑上（插件健康检查、本机自查都能过，不再连环 spawn），
+ *   再每 30 秒看一眼 Tailscale 地址有没有出现，出现了当场补绑，
+ *   地址消失（Tailscale 关了）就把对外那份关掉，等它回来。
+ *   以前是启动时直接 bind Tailscale IP，IP 不在就 EADDRNOTAVAIL 退出，
+ *   表现就是「Tailscale 一断，mini 再也连不上，除非手动重启服务」。
  *
  * 启动：node bin/mcp_server.js
  * 接口：POST http://<tailscale-ip>:8799/mcp
  */
 const http = require('http');
-const os = require('os');
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
@@ -30,42 +36,7 @@ const CFG = require('./config');
 const IDX_DB = path.join(CFG.DATA, 'index', 'search.db');
 const TOKEN_FILE = path.join(CFG.STATE, 'mcp_token');
 const ACCESS_LOG = path.join(CFG.STATE, 'mcp_access.log');
-/* 只监听 Tailscale 地址。为什么不用 0.0.0.0：
- * 那样同一个 Wi-Fi 下的任何设备（包括访客）都能访问你的全部聊天记录，
- * 而 Tailscale 地址只有你账号下的设备能路由到。
- * 探测顺序：Tailscale CLI -> 本机 100.64.0.0/10 网卡 -> 仅本机回环。 */
-function detectBindAddress() {
-  if (process.env.WX_MCP_HOST) return process.env.WX_MCP_HOST;
-
-  const cli = [
-    '/Applications/Tailscale.app/Contents/MacOS/Tailscale',
-    '/usr/local/bin/tailscale',
-    '/opt/homebrew/bin/tailscale',
-    'tailscale',
-  ];
-  for (const c of cli) {
-    try {
-      const out = execFileSync(c, ['ip', '-4'], { encoding: 'utf8', timeout: 3000 }).trim();
-      const first = out.split('\n').map(s => s.trim()).filter(Boolean)[0];
-      if (first && /^\d+\.\d+\.\d+\.\d+$/.test(first)) return first;
-    } catch (e) { /* 没装 / 没登录，换下一个 */ }
-  }
-
-  /* CGNAT 段 100.64.0.0/10 是 Tailscale 的默认分配区间 */
-  const nets = os.networkInterfaces();
-  for (const list of Object.values(nets)) {
-    for (const a of list || []) {
-      if (a.family !== 'IPv4' || a.internal) continue;
-      const p = a.address.split('.').map(Number);
-      if (p[0] === 100 && p[1] >= 64 && p[1] <= 127) return a.address;
-    }
-  }
-
-  console.error('⚠️  没检测到 Tailscale，退化为只监听 127.0.0.1（其他设备连不上）。\n' +
-    '   想跨机使用请先装 Tailscale 并登录，或用 WX_MCP_HOST=你的IP 手动指定。');
-  return '127.0.0.1';
-}
-const HOST = detectBindAddress();
+const HOST = process.env.WX_MCP_HOST || '100.101.85.60';
 const PORT = parseInt(process.env.WX_MCP_PORT || '8799', 10);
 
 /* ---------- token ---------- */
@@ -109,7 +80,7 @@ server.registerTool('wechat_search', {
   title: '搜索微信聊天记录',
   annotations: { readOnlyHint: true },
   description:
-    '在全部微信聊天记录里按关键词检索（已解密到本地，含 2018 年至今全部历史与公众号消息）。' +
+    '在全部微信聊天记录里按关键词检索（已解密到本地，覆盖 2018 年至今全部历史）。' +
     '支持多个关键词（空格分隔），返回时间、会话、发送者、命中片段。' +
     '拿到结果后可用 wechat_context 取某条消息前后的对话。',
   inputSchema: {
@@ -216,7 +187,7 @@ server.registerTool('wechat_sessions', {
  * 覆盖率 99.3%（剩下 0.7% 是系统消息/推送，本来就不该算到人头上）。 */
 let NAME_MAP = {};
 try { NAME_MAP = JSON.parse(fs.readFileSync(path.join(CFG.STATE, 'name_map.json'), 'utf8')); } catch (e) {}
-const SELF_ID = CFG.SELF || '';
+const SELF_ID = 'fenfeizhiye';
 
 function personCandidates(q) {
   const key = String(q).trim().toLowerCase();
@@ -358,7 +329,7 @@ function authorized(req, url) {
   return url.searchParams.get('token') === TOKEN;
 }
 
-const httpServer = http.createServer(async (req, res) => {
+const handler = async (req, res) => {
   const url = new URL(req.url, 'http://' + (req.headers.host || 'localhost'));
   const ip = (req.socket.remoteAddress || '').replace(/^::ffff:/, '');
 
@@ -395,18 +366,67 @@ const httpServer = http.createServer(async (req, res) => {
   res.on('close', () => transport.close());
   await server.connect(transport);
   await transport.handleRequest(req, res, body);
-});
+};
 
-httpServer.listen(PORT, HOST, () => {
-  /* 把实际监听地址写下来：Obsidian 插件要探活，但它猜不到绑的是哪个地址
-   * （绑 Tailscale IP 时 127.0.0.1 是连不上的）。 */
-  try {
-    fs.writeFileSync(path.join(CFG.STATE, 'mcp_addr'), `${HOST}:${PORT}`);
-  } catch (e) { /* 写不了不影响服务本身 */ }
-  console.log(`微信检索 MCP 已启动：http://${HOST}:${PORT}/mcp`);
-  console.log(`索引 ${db.prepare('SELECT count(*) c FROM messages').get().c} 条，只读，仅 Tailscale 可达`);
-});
+/* ---------- 监听：本机那份先站稳，对外那份随时补 ---------- */
+const listeners = new Map(); // addr -> server
 
-function shutdown() { try { db.close(); } catch (e) {} process.exit(0); }
+function listenOn(addr) {
+  return new Promise(resolve => {
+    const s = http.createServer(handler);
+    const fail = e => resolve({ ok: false, code: e.code, msg: e.message });
+    s.once('error', fail);
+    s.listen(PORT, addr, () => {
+      s.removeListener('error', fail);
+      s.on('error', e => console.error(`[mcp] ${addr} 监听出错：${e.message}`));
+      listeners.set(addr, s);
+      resolve({ ok: true });
+    });
+  });
+}
+
+/* 这个地址现在还挂在某张网卡上吗（Tailscale 关了就没） */
+function ifaceHas(ip) {
+  const nis = require('os').networkInterfaces();
+  return Object.values(nis).some(list => list && list.some(i => i.address === ip));
+}
+
+async function ensurePublic() {
+  if (listeners.has(HOST)) {
+    if (!ifaceHas(HOST)) {
+      try { listeners.get(HOST).close(); } catch (e) { /* ignore */ }
+      listeners.delete(HOST);
+      console.log(`[mcp] ${HOST} 从网卡上消失了（Tailscale 断了），暂停对外监听，等它回来`);
+    }
+    return;
+  }
+  if (!ifaceHas(HOST)) return; // 地址还没出现，安静等着
+  const r = await listenOn(HOST);
+  if (r.ok) console.log(`[mcp] ✓ 对外已就绪：http://${HOST}:${PORT}/mcp`);
+  else console.error(`[mcp] 绑定 ${HOST} 失败：${r.code || r.msg}`);
+}
+
+(async () => {
+  const lo = await listenOn('127.0.0.1');
+  if (!lo.ok) {
+    if (lo.code === 'EADDRINUSE') {
+      console.log(`[mcp] 已有实例在跑（127.0.0.1:${PORT} 被占用），本进程退出，避免拉起一堆重复服务`);
+      process.exit(0);
+    }
+    console.error(`[mcp] 本机监听失败：${lo.code || lo.msg}`);
+  } else {
+    console.log(`[mcp] 本机 127.0.0.1:${PORT} 就绪`);
+  }
+  await ensurePublic();
+  const timer = setInterval(ensurePublic, 30000);
+  timer.unref();
+  console.log(`[mcp] 索引 ${db.prepare('SELECT count(*) c FROM messages').get().c} 条，只读，token 在 state/mcp_token`);
+})();
+
+function shutdown() {
+  for (const s of listeners.values()) { try { s.close(); } catch (e) { /* ignore */ } }
+  try { db.close(); } catch (e) {}
+  process.exit(0);
+}
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);

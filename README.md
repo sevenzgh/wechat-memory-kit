@@ -279,6 +279,18 @@ cp -r wechat-memory-kit ~/.agents/skills/        # Codex（注意不是 ~/.codex
 
 ## 更新日志
 
+**v1.3.5** — MCP 检索服务不再被 Tailscale 的开关牵着走
+- 以前 `mcp_server.js` 启动时直接 bind `100.101.85.60`（Tailscale IP），
+  Tailscale 没起来就 `EADDRNOTAVAIL` 退出。表现：**Tailscale 一断，mini 再也连不上，
+  除非手动重启服务**
+- 现在分两份监听：**本机 `127.0.0.1` 先绑上**（插件健康检查、本机自查都能过），
+  对外那份每 30 秒看一眼 Tailscale 地址在不在——出现了当场补绑，掉了就关掉等它回来，
+  全程不用重启进程、不绑 `0.0.0.0`、不暴露到 Wi-Fi
+- 端口已被占用时新进程直接退出，不再拉起一堆重复服务
+- 插件健康检查改打 `127.0.0.1`（打 Tailscale 地址会因为地址不在而连环 spawn）
+- 修 `install-schedule.command` 的 `cd` 层级：之前退到上一级找 `bin/schedule.sh` 直接报
+  `No such file or directory`（退出码 127）
+
 **v1.3.4** — 让「关机再开机自己补上」真的成立
 - 找到「数据停在某一天」的两个真凶：① 机器那几天是关着的；② `sync_guard.sh` 的跳过分支
   在 `trap` 之前就 `exit`，一次异常退出留下的锁会让**之后所有轮次全部跳过**。

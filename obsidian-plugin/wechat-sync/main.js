@@ -35,7 +35,9 @@ const DEFAULTS = {
   intervalMinutes: 15,
   script: '/Users/zheng/WorkBuddy/wechat-obsidian/bin/sync.sh',
   /* 检索服务：mini 上的 AI 通过 Tailscale 连过来读聊天记录。
-   * 这台机器的 launchd 不可用，所以由插件顺带看住它。 */
+   * 这台机器的 launchd 不可用，所以由插件顺带看住它。
+   * mcpHost 是「对外地址」，健康检查永远打本机回环：服务现在一定绑 127.0.0.1，
+   * 对外那份由服务自己等 Tailscale 起来补绑，插件不用管。 */
   mcpScript: '/Users/zheng/WorkBuddy/wechat-obsidian/bin/mcp_server.js',
   mcpHost: '100.101.85.60',
   mcpPort: 8799,
@@ -206,7 +208,7 @@ module.exports = class WeChatSyncPlugin extends Plugin {
     };
 
     const req = http.get(
-      { host, port, path: '/health', timeout: 1200 },
+      { host: '127.0.0.1', port, path: '/health', timeout: 1500 },
       res => {
         res.resume();
         probe('ensureMcp: 存活 ' + res.statusCode);
