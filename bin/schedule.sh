@@ -130,11 +130,16 @@ PLISTEOF
       say "  立即补一次：bash bin/schedule.sh --run"
     else
       rm -f "$PLIST"
-      say "✗ 这台机器的 launchd 拒绝装载系统服务（BootStrap error 5）"
-      say "  常见于被 MDM 管控、或沙盒限制的终端环境。"
-      say "  改用 Obsidian 插件模式即可："
-      say "    cp -r obsidian-plugin/wechat-sync <vault>/.obsidian/plugins/"
-      say "    再在插件设置里把间隔设为 15，并把 Obsidian 加入「登录项」"
+      say "✗ 这个进程没权限跟 launchd 的 gui 域说话（Bootstrap error 5）"
+      say ""
+      say "  分两种情况："
+      say "  ① 你是在 AI Agent / 受限 shell 里跑的 → 换到「终端.app」里再跑一次同样的命令，"
+      say "     或者直接双击工具包根目录的 install-schedule.command"
+      say "  ② 你本来就在终端.app 里 → 这台 macOS 就是不让装（26 对后台项收得很紧），"
+      say "     用插件模式，效果一样，不用再折腾："
+      say "       cp -r obsidian-plugin/wechat-sync <vault>/.obsidian/plugins/"
+      say "       插件设置里间隔填 15（默认就是）"
+      say "       系统设置 → 通用 → 登录项，把 Obsidian 打开"
       exit 1
     fi
 
