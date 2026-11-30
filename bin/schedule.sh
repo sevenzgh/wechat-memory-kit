@@ -49,8 +49,8 @@ status_now() {
   fi
 
   NODE=""
-  for c in "$HOME"/.workbuddy/binaries/node/versions/*/bin/node /opt/homebrew/bin/node /usr/local/bin/node; do
-    [ -x "$c" ] && NODE="$c"
+  for c in "$HOME/WeChatData/bin/node" "$HOME"/.workbuddy/binaries/node/versions/*/bin/node /opt/homebrew/bin/node /usr/local/bin/node; do
+    [ -x "$c" ] && { NODE="$c"; break; }
   done
   if [ -n "$NODE" ]; then
     DATA=$( "$NODE" -e "try{process.stdout.write(require('$ROOT/bin/config').DATA)}catch(e){}" 2>/dev/null )

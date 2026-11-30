@@ -4,10 +4,11 @@
 set -u
 
 NODE=""
-for c in "$HOME"/.workbuddy/binaries/node/versions/*/bin/node \
+for c in "$HOME/WeChatData/bin/node" \
+         "$HOME"/.workbuddy/binaries/node/versions/*/bin/node \
          /opt/homebrew/bin/node \
          /usr/local/bin/node; do
-  [ -x "$c" ] && NODE="$c"
+  [ -x "$c" ] && { NODE="$c"; break; }
 done
 
 if [ -z "$NODE" ]; then

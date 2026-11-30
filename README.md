@@ -250,6 +250,43 @@ bash bin/setup-keys.sh --restore-app
 
 ---
 
+## 老是弹「node 想访问其他 App 的数据」
+
+macOS 15 起多了个 TCC 服务 **App Data**（`kTCCServiceSystemPolicyAppData`）。
+只要一个进程去读**别的 App 的容器目录**，系统就弹一次授权框。
+
+我们读的是 `~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files`
+—— 微信的沙盒容器，正好踩中。表现是每 15 分钟（每轮同步）弹一次，
+点「允许」下次还弹。
+
+**点允许记不住的原因**：这个授权绑定在二进制的**代码要求（code requirement）**上。
+`node` 是个命令行进程，路径又落在版本化目录里（`versions/22.23.4-6/bin/node`），
+路径一变、或进程每次都是新的，TCC 匹配不上，就重新问。
+
+**一次性解决办法**：把 node 固定到一个路径，再把这个文件加进「完全磁盘访问」。
+FDA 比 App Data 更强，记录会绑在文件当前的签名上，之后不再询问。
+
+```bash
+bash bin/pin-node.sh
+```
+
+它会做两件事：把 node 复制到 `~/WeChatData/bin/node`（**已存在就不覆盖**，
+因为文件一变授权又失效），并打印下一步要选的路径。然后手动：
+
+1. 系统设置 → 隐私与安全性 → 完全磁盘访问
+2. 点 `+`，按 `Cmd+Shift+G` 粘贴 `~/WeChatData/bin/node`，选中，打开开关
+3. 已经开着的终端/Obsidian 建议退出重开一次，让新授权生效
+
+之后所有脚本（`sync.sh` / `sync_guard.sh` / `mcp.sh`）都会优先用这个固定路径的 node。
+
+> 注意：Homebrew 装的 node 是 ~50KB 的壳子，依赖 Cellar 里的 `libnode.dylib`，
+> 单独复制出来跑不了。`pin-node.sh` 会自动跳过这种，优先用自带完整二进制的 node。
+>
+> 授权范围说明：给 node 完全磁盘访问 = 任何 node 脚本都能读全盘。图省事的代价在这里，
+> 不放心的话改为每次手动点「允许」，或把同步跑在一台专用机器上。
+
+---
+
 ## 目录里都是什么
 
 | 文件 | 给谁看 |
@@ -278,6 +315,14 @@ cp -r wechat-memory-kit ~/.agents/skills/        # Codex（注意不是 ~/.codex
 ---
 
 ## 更新日志
+
+**v1.3.7** — 不再每轮弹「node 想访问其他 App 的数据」
+- 新增 `bin/pin-node.sh`：把 node 复制到 `~/WeChatData/bin/node` 并固定住。
+  macOS 15 的 App Data 授权绑定在二进制签名上，路径一变就失效，固定后授权才留得住
+- `sync.sh` / `sync_guard.sh` / `mcp.sh` / `schedule.sh` 统一优先用这个固定路径；
+  同时修掉「取最后一个候选」的老问题（原来 brew 版 node 会覆盖自带版，选中的是不确定的）
+- `install.sh` 装完自动跑一次 `pin-node.sh` 并提示去开完全磁盘访问
+- README 新增「老是弹 node 想访问其他 App 的数据」一节
 
 **v1.3.6** — 检索服务交给 launchd 托管，不再靠"有人开着 Obsidian"续命
 - 新增 `bin/mcp.sh` + `com.wechat-memory.mcp` 这个 LaunchAgent：`KeepAlive`，进程挂了

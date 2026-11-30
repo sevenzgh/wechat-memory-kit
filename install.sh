@@ -51,6 +51,12 @@ if [ -z "$NODE" ]; then
 fi
 ok "Node $("$NODE" -v)"
 
+# 固定 node 路径。macOS 15 起，非微信进程读微信容器会弹「想访问其他 App 的数据」，
+# 授权绑定在二进制签名上，node 路径一变就失效、每轮重问。固定下来只需授权一次。
+if [ -x "$ROOT/bin/pin-node.sh" ]; then
+  sh "$ROOT/bin/pin-node.sh" 2>&1 | sed 's/^/   /'
+fi
+
 # ---------- 3. 依赖 ----------
 if [ -d node_modules/better-sqlite3-multiple-ciphers ] && [ -d node_modules/@modelcontextprotocol/sdk ]; then
   ok "依赖已存在，跳过安装"

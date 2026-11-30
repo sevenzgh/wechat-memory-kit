@@ -44,11 +44,12 @@ fi
 
 # ---------- 找 node ----------
 NODE=""
-for c in "$HOME"/.workbuddy/binaries/node/versions/*/bin/node \
+for c in "$HOME/WeChatData/bin/node" \
+         "$HOME"/.workbuddy/binaries/node/versions/*/bin/node \
          /opt/homebrew/bin/node \
          /usr/local/bin/node \
          /usr/bin/node; do
-  [ -x "$c" ] && NODE="$c"
+  [ -x "$c" ] && { NODE="$c"; break; }
 done
 if [ -z "$NODE" ]; then
   say "✗ 找不到 node，本轮放弃（brew install node 或重跑 install.sh）"
