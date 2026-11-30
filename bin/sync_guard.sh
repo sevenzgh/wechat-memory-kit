@@ -65,15 +65,23 @@ mkdir -p "$STATE_DIR" 2>/dev/null
 
 # ---------- 互斥锁 ----------
 if ! mkdir "$LOCK" 2>/dev/null; then
+  HOLDER=$(cat "$LOCK/pid" 2>/dev/null || echo "")
   LOCK_MTIME=$(stat -f %m "$LOCK" 2>/dev/null || echo "")
   [ -n "$LOCK_MTIME" ] || LOCK_MTIME=$(date +%s)
   AGE=$(( $(date +%s) - LOCK_MTIME ))
-  if [ "$AGE" -lt "$STALE_SECS" ]; then
-    HOLDER=$(cat "$LOCK/pid" 2>/dev/null || echo "?")
+  # 持有者还活着就老实排队；pid 没了 = 上次被强杀（关机 / 强制退出 / kill -9），
+  # 立刻接管，别等 30 分钟超时——不然「开机自动补」会被一节死锁挡住。
+  ALIVE=0
+  if [ -n "$HOLDER" ] && kill -0 "$HOLDER" 2>/dev/null; then ALIVE=1; fi
+  if [ "$ALIVE" = "1" ] && [ "$AGE" -lt "$STALE_SECS" ]; then
     say "上一轮仍在跑（${AGE}s, pid ${HOLDER}），本轮跳过"
     exit 0
   fi
-  say "锁已残留 ${AGE}s，强制接管"
+  if [ "$ALIVE" = "1" ]; then
+    say "锁已 ${AGE}s 未更新，pid ${HOLDER} 疑似被复用，强制接管"
+  else
+    say "锁残留（pid ${HOLDER:-?} 已不在），接管"
+  fi
   rm -rf "$LOCK"
   mkdir "$LOCK" 2>/dev/null || exit 0
 fi
