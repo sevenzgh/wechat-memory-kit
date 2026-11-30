@@ -279,6 +279,30 @@ cp -r wechat-memory-kit ~/.agents/skills/        # Codex（注意不是 ~/.codex
 
 ## 更新日志
 
+**v1.3.4** — 让「关机再开机自己补上」真的成立
+- 找到「数据停在某一天」的两个真凶：① 机器那几天是关着的；② `sync_guard.sh` 的跳过分支
+  在 `trap` 之前就 `exit`，一次异常退出留下的锁会让**之后所有轮次全部跳过**。
+  现在拿到锁的第一时间就挂 `trap`，锁里写 pid，退出时只清自己的锁
+- 插件把「上次成功同步」落盘到 `data.json`（`lastOkAt`）：关机重启后知道欠了多久，
+  不会因为内存清零而装死；从没成功过也会直接跑
+- 唤醒补跑更及时：除了 60 秒心跳，切回 Obsidian 窗口 / 系统唤醒也会查一次
+  （带 2 分钟冷却，避免来回切窗口踢同步进程）
+- `ensureMcp` 加 2 分钟冷却：健康检查失败不再连环拉起 node 进程
+- 状态栏显示 `微信 09:35`，超过 3 个间隔变成 `微信 09:35 前`
+- 新增 `install-schedule.command`：**双击**就在你自己的终端里装 launchd
+  （Agent 沙箱里 `launchctl bootstrap` 一律 `error 5`，真终端里可以装上）
+- 装了 launchd 的机器上，插件自动改走 `sync_guard.sh`，两边撞车时后来者跳过而不是写坏索引
+
+**v1.3.3** — 定时同步：不再依赖手动跑，也不会"明天就停在昨天"
+- 新增 `bin/schedule.sh`：launchd 定时器，默认 15 分钟，`RunAtLoad` 让开机登录后立刻补一次，
+  睡眠唤醒后补跑；`--status` 看装载状态、上一轮结果、索引最新时间
+- 新增 `bin/sync_guard.sh`：单次同步的包装层——互斥锁（防并发写坏 `search.db`）、
+  30 分钟残留锁强制接管、日志超 5MB 轮转、每轮结果写 `state/last_sync.json`
+- Obsidian 插件加 `catchUp` 心跳：每 60 秒检查一次，休眠/挂起后落后就补跑，
+  不再出现"合盖一晚上，早上还是昨天的数据"
+- `schedule.sh` 遇到 `Bootstrap failed: 5` 会明确告知本机 launchd 不可用，并给出插件模式的做法
+- 文档补「让它自己跑」一节，写清两种模式的前提与冲突点
+
 **v1.3.2** — 修两个会把流程卡死的坑（mini 实测反馈）
 - `prepare_signing_basis` 的 mv 陷阱：旧副本删不掉时 `mv` 会把新包**塞进**旧包里
   （mv 到已存在的目录），包根多出一个 `.app` 子目录，之后每次 `codesign` 都报

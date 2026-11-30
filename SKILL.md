@@ -202,6 +202,44 @@ JSONL 导出 149918 条 -> ~/WeChatData/export/messages.jsonl
 
 同一个会话的历史可能横跨多个分库，导出器会合并后按时间排序，写成一个文件。
 
+## 让它自己跑（不然明天就停了）
+
+到这一步数据只更新过一次。想让「随时能查到最新消息」，得挂一个定时任务。两条路，**先试 launchd**：
+
+```bash
+bash bin/schedule.sh --install     # 每 15 分钟 + 登录/开机自动补跑
+bash bin/schedule.sh --status      # 看是否装载、上一轮结果、索引最新时间
+```
+
+`RunAtLoad` 保证开机登录后立刻补一次，`StartInterval` 负责之后每 15 分钟一次；
+睡眠期间不跑，唤醒后的第一拍会补上。日志在 `logs/sync.log`，超过 5MB 自动轮转。
+
+**如果报 `Bootstrap failed: 5: Input/output error`**，说明这个终端进程没有权限跟
+launchd 的 gui 域说话（AI Agent 的沙箱、MDM 管控、或某些受限 shell 都会这样），
+**不代表整台机器不能用 launchd**。换到自己的「终端.app」里再跑一次同样的命令，
+多半就能装上。还不行再用插件模式：
+
+```bash
+cp -r obsidian-plugin/wechat-sync "<vault>/.obsidian/plugins/"
+```
+
+插件设置里把间隔填 `15`（默认就是 15）。它有三个动作要理解：
+
+| 动作 | 时机 | 作用 |
+|---|---|---|
+| `bootTimer` | Obsidian 启动 10 秒后 | 开机/重开 Obsidian 立刻补一次，把关机那段补上 |
+| `catchUp` | 每 60 秒检查心跳 | 合盖休眠后恢复，落后就补跑，不用等下一轮 |
+| `focus / visibilitychange` | 切回 Obsidian 窗口 | 立刻查一次，不用等下一拍心跳 |
+
+「上次成功同步」是**写进 data.json 的**，不是只存内存——所以关机重启后插件知道欠了多久，
+不会因为「内存里没记录」而装死。状态栏会显示 `微信 09:35`，超过 3 个间隔变成 `微信 09:35 前`。
+
+插件模式的唯一前提是 **Obsidian 要在登录项里**（系统设置 → 通用 → 登录项 → 加 Obsidian）。
+它不启动，同步和 MCP 检索服务都不会活。
+
+> 两种模式别同时开：插件和 launchd 一起跑会并发写 `search.db`。
+> 如果两边都想留，插件会自动改走 `sync_guard.sh`（带互斥锁），撞车时后来者直接跳过。
+
 ## 怎么确认真的成功了
 
 **只看一个文件：`~/WeChatData/export/manifest.json`**

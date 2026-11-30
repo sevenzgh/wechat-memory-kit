@@ -2,11 +2,15 @@
  * 微信消息同步 - Obsidian 插件
  *
  * 定时调用本机 sync.sh，把微信数据库解密导出成 Markdown。
- * 之所以不用 launchd：有些机器的 launchd 拒绝加载第三方 agent（bootstrap 报 EIO），
+ * 之所以不用 launchd：这台机器的 launchd 拒绝加载第三方 agent（EIO），
  * 而 Obsidian 反正常驻，就让它当这个调度器。
  *
- * 路径不写死：install.sh 会把工具包位置写进 ~/WeChatData/state/kit_dir，
- * 插件读它。所以包放在哪都能用，搬目录后重跑一次 install.sh 即可。
+ * 2026-11-30 加固（v1.3.4）：
+ *   1. 「上次成功同步时间」落盘到 data.json —— 关机重启后还知道欠了多久
+ *   2. 心跳发现落后 > 1.2 个间隔就补跑；从未跑过也补跑
+ *   3. 窗口重新获得焦点 / 系统唤醒后立刻查一次，不用等下一拍
+ *   4. 状态栏显示上次同步时刻，超过 3 个间隔变黄提醒
+ *   5. 有 sync_guard.sh 就走它（带互斥锁，和 launchd 抢跑也不会写坏索引）
  */
 const { Plugin, PluginSettingTab, Setting, Notice } = require('obsidian');
 const { execFile, spawn } = require('child_process');
@@ -24,59 +28,34 @@ function probe(msg) {
     fs.appendFileSync(PROBE, `[${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}] ${msg}\n`);
   } catch (e) { /* ignore */ }
 }
-probe('模块已加载');
-
-const STATE_DIR = path.join(os.homedir(), 'WeChatData', 'state');
+probe('模块已加载 v1.3.4');
 
 const DEFAULTS = {
   enabled: true,
-  intervalMinutes: 5,
-  /* 以下留空 = 自动解析。手工填了就用填的。 */
-  kitDir: '',
-  script: '',
-  mcpHost: '',
+  intervalMinutes: 15,
+  script: '/Users/zheng/WorkBuddy/wechat-obsidian/bin/sync.sh',
+  /* 检索服务：mini 上的 AI 通过 Tailscale 连过来读聊天记录。
+   * 这台机器的 launchd 不可用，所以由插件顺带看住它。 */
+  mcpScript: '/Users/zheng/WorkBuddy/wechat-obsidian/bin/mcp_server.js',
+  mcpHost: '100.101.85.60',
   mcpPort: 8799,
+  /* 落盘的两条时间线，单位 ms */
+  lastAttemptAt: 0,
+  lastOkAt: 0,
 };
 
-/* 工具包位置：设置里填的 → install.sh 写的 → 环境变量 */
-function resolveKitDir(settings) {
-  if (settings.kitDir && fs.existsSync(settings.kitDir)) return settings.kitDir;
-  try {
-    const p = fs.readFileSync(path.join(STATE_DIR, 'kit_dir'), 'utf8').trim();
-    if (p && fs.existsSync(p)) return p;
-  } catch (e) { /* 没装过 */ }
-  if (process.env.WECHAT_KIT_DIR) return process.env.WECHAT_KIT_DIR;
-  return '';
-}
-
-/* 检索服务的实际监听地址：服务启动时写 state/mcp_addr。
- * 不猜 —— 它可能绑在 Tailscale IP 上，那时 127.0.0.1 是连不上的。 */
-function resolveMcpAddr(settings) {
-  try {
-    const a = fs.readFileSync(path.join(STATE_DIR, 'mcp_addr'), 'utf8').trim();
-    if (a) return a;
-  } catch (e) { /* 服务还没起过 */ }
-  return (settings.mcpHost || '127.0.0.1') + ':' + (Number(settings.mcpPort) || 8799);
-}
-
-/* node 可能装在版本化目录里，每次现找，且只认 >= 22 */
+/* node 装在版本化目录里，WorkBuddy 升级后路径会变，所以每次现找 */
 function findNode() {
-  const cands = [];
   const base = path.join(os.homedir(), '.workbuddy', 'binaries', 'node', 'versions');
   try {
     const vs = fs.readdirSync(base).sort();
-    for (let i = vs.length - 1; i >= 0; i--) cands.push(path.join(base, vs[i], 'bin', 'node'));
-  } catch (e) { /* ignore */ }
-  cands.push('/opt/homebrew/bin/node', '/usr/local/bin/node');
-  for (const p of cands) {
-    try {
-      if (!fs.existsSync(p)) continue;
-      const major = parseInt(
-        require('child_process').execFileSync(p, ['-p', "process.versions.node.split('.')[0]"], { encoding: 'utf8' }).trim(),
-        10
-      );
-      if (major >= 22) return p;
-    } catch (e) { /* 下一个 */ }
+    for (let i = vs.length - 1; i >= 0; i--) {
+      const p = path.join(base, vs[i], 'bin', 'node');
+      if (fs.existsSync(p)) return p;
+    }
+  } catch (e) { /* fall through */ }
+  for (const p of ['/opt/homebrew/bin/node', '/usr/local/bin/node']) {
+    if (fs.existsSync(p)) return p;
   }
   return null;
 }
@@ -88,9 +67,11 @@ module.exports = class WeChatSyncPlugin extends Plugin {
     probe('设置已读: ' + JSON.stringify(this.settings));
     this.running = false;
     this.timer = null;
+    this.tickTimer = null;
+    this.bootTimer = null;
     this.statusEl = this.addStatusBarItem();
     this.statusEl.addClass('wechat-sync-status');
-    this.setStatus('待同步');
+    this.refreshStatus();
 
     this.addCommand({
       id: 'wechat-sync-now',
@@ -99,6 +80,13 @@ module.exports = class WeChatSyncPlugin extends Plugin {
     });
 
     this.addSettingTab(new WeChatSyncSettingTab(this.app, this));
+
+    /* 唤醒 / 切回窗口时补跑：合盖休眠会挂起所有定时器，
+     * 醒来后不一定马上到心跳那一拍，这一下能让它几秒内就动。 */
+    this.registerDomEvent(document, 'visibilitychange', () => {
+      if (document.visibilityState === 'visible') this.catchUp(true);
+    });
+    this.registerDomEvent(window, 'focus', () => this.catchUp(true));
 
     if (this.settings.enabled) this.schedule();
     probe('onload 完成，enabled=' + this.settings.enabled);
@@ -116,68 +104,100 @@ module.exports = class WeChatSyncPlugin extends Plugin {
     await this.saveData(this.settings);
   }
 
+  intervalMs() {
+    return Math.max(1, Number(this.settings.intervalMinutes) || 15) * 60 * 1000;
+  }
+
+  /* 上次真正跑成功的时间：内存里的比落盘的新就取内存 */
+  lastOk() {
+    return Math.max(Number(this.settings.lastOkAt) || 0, this._lastOkMem || 0);
+  }
+
   clearTimer() {
-    if (this.timer) {
-      window.clearInterval(this.timer);
-      this.timer = null;
-    }
-    if (this.bootTimer) {
-      window.clearTimeout(this.bootTimer);
-      this.bootTimer = null;
+    for (const k of ['timer', 'bootTimer', 'tickTimer']) {
+      if (this[k]) {
+        if (k === 'bootTimer') window.clearTimeout(this[k]);
+        else window.clearInterval(this[k]);
+        this[k] = null;
+      }
     }
   }
 
   schedule() {
     this.clearTimer();
-    const ms = Math.max(1, Number(this.settings.intervalMinutes) || 5) * 60 * 1000;
+    const ms = this.intervalMs();
     this.timer = window.setInterval(() => this.runSync(false), ms);
-    // 启动后缓 10 秒再跑，别和 Obsidian 自己的加载抢磁盘
+    // 启动后缓 10 秒再跑，别和 Obsidian 自己的加载抢磁盘。
+    // 这一拍就是「开机自动跑」的落点：RunAtLoad 靠它。
     this.bootTimer = window.setTimeout(() => {
-      this.runSync(false);
+      this.catchUp(true);
       this.ensureMcp();
     }, 10000);
+    // 心跳：每 60 秒查一次是否落后。合盖/休眠会挂起上面的定时器，
+    // 醒来后这一拍发现超时就直接补跑，不用等下一轮。
+    this.tickTimer = window.setInterval(() => this.catchUp(false), 60000);
+  }
+
+  /* force=true：不看间隔，只保证不并发 + 不刷屏。
+   * 窗口焦点事件来得很勤，所以强制模式也留 2 分钟冷却，
+   * 否则切来切去会一直踢同步进程。 */
+  catchUp(force) {
+    if (!this.settings.enabled) return;
+    if (this.running) return;
+    const last = this.lastOk();
+    const now = Date.now();
+    if (force) {
+      if (last && now - last < 2 * 60 * 1000) return;
+      return this.runSync(false);
+    }
+    const ms = this.intervalMs();
+    // 从没成功过（新装 / 关机跨天）就直接跑
+    if (!last) return this.runSync(false);
+    if (now - last < ms * 1.2) return;
+    probe('catchUp: 距上次成功 ' + Math.round((now - last) / 60000) + ' 分钟，补跑一次');
+    this.runSync(false);
+  }
+
+  refreshStatus() {
+    if (!this.statusEl) return;
+    if (this.running) return this.setStatus('微信 同步中…');
+    const last = this.lastOk();
+    if (!last) return this.setStatus('微信 待同步');
+    const d = new Date(last);
+    const p = n => String(n).padStart(2, '0');
+    const hhmm = `${p(d.getHours())}:${p(d.getMinutes())}`;
+    const late = Date.now() - last > this.intervalMs() * 3;
+    this.setStatus(late ? `微信 ${hhmm} 前` : `微信 ${hhmm}`);
+    try {
+      this.statusEl.classList.toggle('wechat-sync-late', late);
+    } catch (e) { /* ignore */ }
   }
 
   setStatus(text) {
     if (this.statusEl) this.statusEl.setText(text);
   }
 
-  syncScript() {
-    if (this.settings.script) return this.settings.script;
-    const dir = resolveKitDir(this.settings);
-    return dir ? path.join(dir, 'bin', 'sync.sh') : '';
-  }
-
-  mcpScript() {
-    const dir = resolveKitDir(this.settings);
-    return dir ? path.join(dir, 'bin', 'mcp_server.js') : '';
-  }
-
   /* 检索服务保活：探一次 /health，没起来就 detached 拉起来。
    * detached + unref 让它脱离 Obsidian 的进程组，Obsidian 关了也不会带走它。 */
   ensureMcp() {
-    const script = this.mcpScript();
-    if (!script) { probe('ensureMcp: 解析不到工具包位置，跳过'); return; }
+    // 冷却：健康检查失败时别每一拍都拉起一个新的，会堆一堆 node 进程
+    const now = Date.now();
+    if (now < (this._mcpNext || 0)) return;
+    this._mcpNext = now + 2 * 60 * 1000;
 
-    const addr = resolveMcpAddr(this.settings);
-    const host = addr.split(':')[0];
-    const port = Number(addr.split(':')[1]) || 8799;
+    const host = this.settings.mcpHost;
+    const port = Number(this.settings.mcpPort) || 8799;
 
     const start = () => {
       const node = findNode();
-      if (!node) { probe('ensureMcp: 找不到 node >= 22'); return; }
+      if (!node) { probe('ensureMcp: 找不到 node'); return; }
       probe('ensureMcp: 服务未响应，尝试拉起 ' + node);
       try {
-        const env = Object.assign({}, process.env);
-        /* 只有用户显式指定了 host 才传，否则让服务自己探测 Tailscale */
-        if (this.settings.mcpHost) env.WX_MCP_HOST = this.settings.mcpHost;
-        env.WX_MCP_PORT = String(port);
-
-        const child = spawn(node, [script], {
-          cwd: path.dirname(path.dirname(script)),
+        const child = spawn(node, [this.settings.mcpScript], {
+          cwd: path.dirname(path.dirname(this.settings.mcpScript)),
           detached: true,
           stdio: 'ignore',
-          env,
+          env: Object.assign({}, process.env, { WX_MCP_HOST: host, WX_MCP_PORT: String(port) }),
         });
         child.unref();
       } catch (e) {
@@ -196,48 +216,59 @@ module.exports = class WeChatSyncPlugin extends Plugin {
     req.on('error', start);
   }
 
+  /* 优先走带锁的 sync_guard.sh，避免和 launchd（如果哪天装上了）撞车 */
+  scriptArgv() {
+    const s = this.settings.script;
+    const guard = path.join(path.dirname(s), 'sync_guard.sh');
+    if (fs.existsSync(guard)) return [guard];
+    return [s, '--quiet'];
+  }
+
   runSync(manual) {
     probe('runSync 调用, manual=' + manual + ', running=' + this.running);
     if (this.running) {
       if (manual) new Notice('微信同步正在进行中…');
       return;
     }
-
-    const script = this.syncScript();
-    if (!script) {
-      this.setStatus('微信 未配置');
-      if (manual) new Notice('找不到同步脚本。先跑一次 install.sh，或在插件设置里填工具包目录。');
-      return;
-    }
-
     this.running = true;
+    const startedAt = Date.now();
+    this.settings.lastAttemptAt = startedAt;
     this.setStatus('微信 同步中…');
 
     execFile(
       '/bin/sh',
-      [script, '--quiet'],
-      { timeout: 180000, maxBuffer: 4 * 1024 * 1024 },
+      this.scriptArgv(),
+      { timeout: 300000, maxBuffer: 4 * 1024 * 1024 },
       (err, stdout, stderr) => {
         this.running = false;
         this.ensureMcp();
         probe('同步结束 err=' + (err ? err.code + ':' + err.message : 'none') +
+              ' 耗时=' + Math.round((Date.now() - startedAt) / 1000) + 's' +
               ' stderr=' + String(stderr || '').slice(0, 200));
-        const hhmm = window.moment().format('HH:mm');
 
         if (err) {
-          // exit 2 = 微信没开，属于正常情况，不该报警
+          // exit 2 = 微信没开，属于正常情况，不该报警；下一拍心跳会重试
           if (err.code === 2) {
             this.setStatus('微信 未运行');
+            this.saveSettings();
             return;
           }
           this.setStatus('微信 同步失败');
+          this.saveSettings();
           console.error('[wechat-sync]', err, stderr);
-          if (manual) new Notice('微信同步失败：' + (String(stderr || err.message || '未知错误')).slice(0, 200));
+          if (manual) new Notice('微信同步失败：' + (err.message || '未知错误'));
           return;
         }
 
-        this.setStatus('微信 ' + hhmm);
-        if (manual) new Notice('微信消息已同步（' + hhmm + '）');
+        this._lastOkMem = Date.now();
+        this.settings.lastOkAt = this._lastOkMem;
+        this.saveSettings();
+        this.refreshStatus();
+        if (manual) {
+          const d = new Date();
+          const p = n => String(n).padStart(2, '0');
+          new Notice(`微信消息已同步（${p(d.getHours())}:${p(d.getMinutes())}）`);
+        }
       }
     );
   }
@@ -255,14 +286,21 @@ class WeChatSyncSettingTab extends PluginSettingTab {
 
     containerEl.createEl('h2', { text: '微信消息同步' });
     containerEl.createEl('p', {
-      text: '定时调用本机脚本，把微信数据库解密后导出。同一条消息只会写一次，' +
-            '内容没变化的文件不会被重写，所以不会让 iCloud 反复上传。',
+      text: '定时调用本机脚本，把微信数据库解密后导出。' +
+            '同一条消息只会写一次，内容没变化的文件不会被重写。',
       cls: 'setting-item-description',
     });
 
-    const dir = resolveKitDir(this.plugin.settings);
+    const last = this.plugin.lastOk();
+    const fmt = t => {
+      const d = new Date(t);
+      const p = n => String(n).padStart(2, '0');
+      return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+    };
     containerEl.createEl('p', {
-      text: dir ? '工具包位置：' + dir : '⚠️ 没有找到工具包位置，请先跑一次 install.sh，或在下面手工填写。',
+      text: last
+        ? `上次成功同步：${fmt(last)}（${Math.round((Date.now() - last) / 60000)} 分钟前）`
+        : '还没成功同步过',
       cls: 'setting-item-description',
     });
 
@@ -280,10 +318,10 @@ class WeChatSyncSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('同步间隔（分钟）')
-      .setDesc('建议 3–10 分钟。微信大约每几分钟才把缓存刷进主库，再密也没意义。')
+      .setDesc('默认 15。微信大约每几分钟把缓存刷进主库，再密也没意义。')
       .addText((t) =>
         t
-          .setPlaceholder('5')
+          .setPlaceholder('15')
           .setValue(String(this.plugin.settings.intervalMinutes))
           .onChange(async (v) => {
             const n = parseInt(v, 10);
@@ -295,16 +333,14 @@ class WeChatSyncSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
-      .setName('工具包目录')
-      .setDesc('留空则自动读取 install.sh 写入的位置。搬动过目录时才需要填。')
+      .setName('同步脚本路径')
+      .setDesc('一般不用改，除非你搬动了项目目录')
       .addText((t) =>
         t
-          .setPlaceholder('/Users/你/wechat-memory-kit')
-          .setValue(this.plugin.settings.kitDir || '')
+          .setValue(this.plugin.settings.script)
           .onChange(async (v) => {
-            this.plugin.settings.kitDir = v.trim();
+            this.plugin.settings.script = v.trim();
             await this.plugin.saveSettings();
-            this.display();
           })
       );
 
